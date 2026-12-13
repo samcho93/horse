@@ -63,27 +63,45 @@ function pickItems(j) {
   if (it.item !== undefined) it = it.item;
   return Array.isArray(it) ? it : [it];
 }
-async function callApi(endpoint, params = {}) {
-  if (isDemo()) return demoApi(endpoint, params);
+function xmlToObj(text) {
+  const doc = new DOMParser().parseFromString(text, 'text/xml');
+  if (doc.querySelector('parsererror')) return null;
+  const val = el => { const kids = [...el.children]; if (!kids.length) return el.textContent;
+    const o = {}; kids.forEach(k => { const v = val(k); if (k.tagName in o) { if (!Array.isArray(o[k.tagName])) o[k.tagName] = [o[k.tagName]]; o[k.tagName].push(v); } else o[k.tagName] = v; }); return o; };
+  const root = doc.documentElement; return { [root.tagName]: val(root) };
+}
+async function fetchPage(endpoint, params, pageNo, rows) {
   const base = (S.proxy || API_HOST).replace(/\/+$/, '');
-  const q = new URLSearchParams({ serviceKey: normalizeKey(S.key), pageNo: 1, numOfRows: 1000, _type: 'json', ...params });
+  const q = new URLSearchParams({ serviceKey: normalizeKey(S.key), pageNo, numOfRows: rows, _type: 'json', ...params });
   const url = `${base}${API_BASE}${endpoint}?${q}`;
   let res;
   try { res = await fetch(url, { cache: 'no-store' }); }
   catch (e) {
-    throw new Error('네트워크/CORS 오류로 호출하지 못했습니다.\n공공데이터 서버는 브라우저 직접 호출(CORS)을 막을 수 있습니다. [더보기 → 설정]에서 프록시 주소(동봉된 Cloudflare Worker)를 입력하세요.');
+    throw new Error('네트워크/CORS 오류로 호출하지 못했습니다.\n공공데이터 서버는 브라우저 직접 호출(CORS)을 막습니다. [더보기 → 설정]에서 프록시 주소(동봉된 Cloudflare Worker)를 입력하세요.' + (S.proxy ? '\n(현재 프록시: ' + S.proxy + ' — 주소/배포 상태를 확인하세요)' : ''));
   }
   const text = await res.text();
-  let j;
-  try { j = JSON.parse(text); }
-  catch {
-    const m = text.match(/<(?:returnAuthMsg|resultMsg|errMsg)>([^<]+)</);
-    throw new Error(m ? `API 오류: ${m[1]}` : `응답을 해석할 수 없습니다 (HTTP ${res.status}).`);
-  }
+  let j = null;
+  try { j = JSON.parse(text); } catch { j = xmlToObj(text); }
+  const snippet = text.replace(/\s+/g, ' ').slice(0, 220);
+  if (!j) throw new Error(`응답을 해석할 수 없습니다 (HTTP ${res.status}).\n응답 앞부분: ${snippet}`);
+  // 게이트웨이 오류 형식: {response:{header:{resultCode,resultMsg}}} 또는 OpenAPI_ServiceResponse
+  const gw = j.OpenAPI_ServiceResponse && j.OpenAPI_ServiceResponse.cmmMsgHeader;
+  if (gw) throw new Error(`API 오류: ${gw.returnAuthMsg || gw.errMsg} (코드 ${gw.returnReasonCode || ''})\n→ 인증키가 올바른지, 해당 API를 '활용신청' 했는지 확인하세요.`);
   const h = j.response && j.response.header;
-  if (h && h.resultCode && !['00', '0', '000'].includes(String(h.resultCode)))
-    throw new Error(`API 오류 ${h.resultCode}: ${h.resultMsg || ''}`);
-  return pickItems(j);
+  if (h && h.resultCode && !['00', '0', '000', '03'].includes(String(h.resultCode)))
+    throw new Error(`API 오류 ${h.resultCode}: ${h.resultMsg || ''}\n요청 주소: ${endpoint} ${JSON.stringify(params)}`);
+  const body = j.response && j.response.body;
+  return { items: pickItems(j), total: body ? parseInt(body.totalCount, 10) || 0 : 0 };
+}
+async function callApi(endpoint, params = {}) {
+  if (isDemo()) return demoApi(endpoint, params);
+  const per = params.numOfRows ? +params.numOfRows : 100;
+  const { numOfRows, ...rest } = params;
+  const first = await fetchPage(endpoint, rest, 1, per);
+  let all = first.items;
+  const pages = Math.min(Math.ceil(first.total / per), 10);
+  for (let p = 2; p <= pages; p++) all = all.concat((await fetchPage(endpoint, rest, p, per)).items);
+  return all;
 }
 
 /* ───────────── 데모 데이터(가상) ───────────── */
@@ -232,7 +250,23 @@ views.results = async (arg) => {
     const out = $('#out'); out.innerHTML = loading();
     try {
       const rows = await callApi(EP.result, { meet: st.meet, rc_date: st.date });
-      if (!rows.length) { out.innerHTML = '<div class="empty">해당 날짜에 경주 결과가 없습니다.<br><span class="mute">경마는 보통 금·토·일에 시행됩니다.</span></div>'; return; }
+      if (!rows.length) {
+        out.innerHTML = `<div class="empty">${ymdDash(st.date)} ${MEETS[st.meet]} 경주 결과가 없습니다.<br><span class="mute">결과가 있는 가장 가까운 날을 찾는 중…</span></div><div id="near"></div>`;
+        const hits = [];
+        for (let i = 0; i <= 28 && hits.length < 6; i++) {
+          const d = new Date(Date.now() - i * 864e5); if (![0, 5, 6].includes(d.getDay())) continue;
+          const ds = ymd(d);
+          for (const m of [1, 2, 3, 4]) {
+            if (ds === st.date && m === st.meet) continue;
+            try { const r = await callApi(EP.result, { meet: m, rc_date: ds, numOfRows: 1 }); if (r.length) hits.push([m, ds]); } catch (e) { $('#near').innerHTML = errBox(e); return; }
+            if (!isDemo()) await sleep(120);
+          }
+        }
+        $('#near').innerHTML = hits.length
+          ? `<div class="card"><h3>결과가 있는 최근 경마일</h3><div class="row">${hits.map(([m, d]) => `<button class="btn sm ghost" data-gor="${m}|${d}">${ymdDash(d)} ${MEETS[m]}</button>`).join('')}</div></div>`
+          : '<div class="info">최근 4주 동안 어느 경마장에서도 결과가 조회되지 않습니다. 인증키가 해당 API(경마성적정보)에 활용신청되어 있는지 확인하세요.</div>';
+        return;
+      }
       if (!isDemo()) cacheResults(st.meet, st.date, rows);
       const g = groupBy(rows, 'rcNo');
       out.innerHTML = [...g.entries()].sort((a, b) => a[0] - b[0]).map(([no, rs]) => {
@@ -247,28 +281,67 @@ views.results = async (arg) => {
 };
 
 /* 일정/경주계획 */
+function planCards(rows) {
+  rows.sort((x, y) => x.pgNo - y.pgNo);
+  return rows.map(r => `<div class="card">
+    <div class="race-h"><b>제${esc(r.pgNo)}경주 ${r.rcName ? '· ' + esc(r.rcName) : ''}</b><span class="mute">${esc(r.rcDist)}m</span></div>
+    <div>${[r.rcGrade, r.budam, r.rank, r.ageCond, r.sexCond, r.rcCond, r.newHrCond].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}</div>
+    <div class="mute" style="margin-top:6px">상금 ${[1, 2, 3].map(i => r['chaksun' + i] ? `${i}착 ${(+r['chaksun' + i] / 10000).toLocaleString()}만원` : '').filter(Boolean).join(' · ')}</div></div>`).join('');
+}
+const DOW = ['일', '월', '화', '수', '목', '금', '토'];
 views.plan = async (arg) => {
-  const st = views.plan.st = views.plan.st || { date: today(), meet: S.meet };
-  if (arg === 'today') st.date = today();
+  const st = views.plan.st = views.plan.st || { date: today(), meet: S.meet, mode: 'upcoming' };
+  if (arg === 'today') { st.date = today(); st.mode = 'upcoming'; }
   view.innerHTML = `
     <h2>경주 일정·계획</h2>
-    <div class="card"><div class="row">
-      <input type="date" id="d" class="grow" value="${ymdDash(st.date)}">
-      ${meetSelect('m', st.meet)}
-      <button class="btn" id="go">조회</button></div>
-      <p class="mute" style="margin:8px 0 0">계획 정보는 실제 시행 내용과 다를 수 있습니다.</p></div>
+    <div class="card">
+      <div class="seg" id="mode"><button data-k="upcoming">다가오는 경마일</button><button data-k="date">날짜 지정</button></div>
+      <div class="row" style="margin-top:10px">
+        <input type="date" id="d" class="grow" value="${ymdDash(st.date)}" ${st.mode === 'upcoming' ? 'hidden' : ''}>
+        <select id="m"><option value="0" ${+st.meet === 0 ? 'selected' : ''}>전체 경마장</option>${Object.entries(MEETS).map(([k, v]) => `<option value="${k}" ${+st.meet === +k ? 'selected' : ''}>${v}</option>`).join('')}</select>
+        <button class="btn" id="go">조회</button></div>
+      <p class="mute" style="margin:8px 0 0">'다가오는 경마일'은 오늘부터 3주 안의 경주계획을 자동으로 찾습니다. 계획은 실제 시행과 다를 수 있습니다.</p></div>
     <div id="out"></div>`;
+  const setMode = () => {
+    document.querySelectorAll('#mode button').forEach(x => x.classList.toggle('on', x.dataset.k === st.mode));
+    $('#d').hidden = st.mode === 'upcoming';
+  };
+  setMode();
+  $('#mode').onclick = e => { const k = e.target.dataset.k; if (k) { st.mode = k; setMode(); } };
   $('#go').onclick = async () => {
-    st.date = fromInput($('#d').value); st.meet = +$('#m').value;
+    st.meet = +$('#m').value; st.date = fromInput($('#d').value) || today();
+    const meets = st.meet ? [st.meet] : [1, 2, 3, 4];
     const out = $('#out'); out.innerHTML = loading();
     try {
-      const rows = await callApi(EP.plan, { meet: st.meet, pg_date: st.date });
-      if (!rows.length) { out.innerHTML = '<div class="empty">해당 날짜의 경주 계획이 없습니다.</div>'; return; }
-      rows.sort((a, b) => a.pgNo - b.pgNo);
-      out.innerHTML = rows.map(r => `<div class="card">
-        <div class="race-h"><b>제${esc(r.pgNo)}경주 ${r.rcName ? '· ' + esc(r.rcName) : ''}</b><span class="mute">${esc(r.rcDist)}m</span></div>
-        <div>${[r.rcGrade, r.budam, r.ageCond, r.sexCond, r.rcCond, r.newHrCond].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}</div>
-        <div class="mute" style="margin-top:6px">상금 ${[1, 2, 3].map(i => r['chaksun' + i] ? `${i}착 ${(+r['chaksun' + i] / 10000).toLocaleString()}만원` : '').filter(Boolean).join(' · ')}</div></div>`).join('');
+      if (st.mode === 'date') {
+        let html = '', n = 0;
+        for (const m of meets) {
+          const rows = await callApi(EP.plan, { meet: m, pg_date: st.date });
+          if (rows.length) { n++; html += `<h3 style="margin:14px 2px 8px">${MEETS[m]} · ${ymdDash(st.date)}</h3>` + planCards(rows); }
+        }
+        out.innerHTML = html || `<div class="empty">${ymdDash(st.date)} 에는 경주 계획이 없습니다.<br><span class="mute">'다가오는 경마일'로 가까운 경마일을 찾아보세요.</span></div>`;
+        return;
+      }
+      // 다가오는 경마일: 오늘~21일, 금·토·일 × 경마장 순차 조회
+      const found = []; let tries = 0, fail = 0, lastErr = null;
+      for (let i = 0; i <= 21; i++) {
+        const d = new Date(Date.now() + i * 864e5);
+        if (![0, 5, 6].includes(d.getDay())) continue;
+        const ds = ymd(d);
+        for (const m of meets) {
+          tries++; out.innerHTML = loading(`${ymdDash(ds)} ${MEETS[m]} 확인 중… (${found.length}건 발견)`);
+          try { const rows = await callApi(EP.plan, { meet: m, pg_date: ds }); if (rows.length) found.push({ ds, m, d, rows }); }
+          catch (e) { fail++; lastErr = e; if (fail >= 4) break; }
+          if (!isDemo()) await sleep(150);
+        }
+        if (fail >= 4) break;
+      }
+      if (!found.length) { out.innerHTML = (lastErr ? errBox(lastErr) : '') + '<div class="empty">조회 범위(3주) 안에 공개된 경주계획이 없습니다.<br><span class="mute">경주계획은 시행 직전에야 공개되는 경우가 많습니다. 날짜 지정으로도 확인해 보세요.</span></div>'; return; }
+      out.innerHTML = found.map((f, i) => `<div class="card">
+        <div class="race-h"><b>${ymdDash(f.ds)} (${DOW[f.d.getDay()]}) · ${MEETS[f.m]}</b><span class="mute">${f.rows.length}경주</span></div>
+        <div class="tablewrap"><table><thead><tr><th>경주</th><th>등급</th><th class="n">거리</th><th>조건</th><th class="n">1착상금</th></tr></thead><tbody>${
+          [...f.rows].sort((x, y) => x.pgNo - y.pgNo).map(r => `<tr><td>${esc(r.pgNo)}R${r.rcName ? ' <b>' + esc(r.rcName) + '</b>' : ''}</td><td>${esc(r.rcGrade)}</td><td class="n">${esc(r.rcDist)}</td><td>${esc([r.ageCond, r.sexCond, r.budam].filter(Boolean).join(' '))}</td><td class="n">${r.chaksun1 ? (+r.chaksun1 / 10000).toLocaleString() + '만' : '-'}</td></tr>`).join('')}</tbody></table></div>
+        <div style="margin-top:8px"><button class="btn sm ghost" data-gor="${f.m}|${f.ds}">이 날짜 결과 보기</button></div></div>`).join('');
     } catch (e) { out.innerHTML = errBox(e); }
   };
   $('#go').click();
@@ -446,8 +519,9 @@ views.more = () => {
 let deferredPrompt = null;
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; const b = $('#install'); if (b) b.hidden = false; });
 document.addEventListener('click', e => {
-  const t = e.target.closest('[data-tab],[data-go],[data-horse],[data-fav]');
+  const t = e.target.closest('[data-tab],[data-go],[data-horse],[data-fav],[data-gor]');
   if (!t) return;
+  if (t.dataset.gor) { const [m, d] = t.dataset.gor.split('|'); views.results.st = { date: d, meet: +m, rcNo: '' }; return go('results'); }
   if (t.dataset.tab) return go(t.dataset.tab);
   if (t.dataset.go) { e.preventDefault(); return go(t.dataset.go, t.dataset.arg); }
   if (t.dataset.horse) { views.horse.st = { q: t.dataset.horse }; return go('horse'); }

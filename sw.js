@@ -1,5 +1,5 @@
 // 앱 셸은 캐시 우선(오프라인 실행), API 호출은 항상 네트워크
-const VER = 'kra-info-v1';
+const VER = 'kra-info-v4';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'];
 self.addEventListener('install', e => {
