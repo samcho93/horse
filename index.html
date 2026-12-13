@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f3d2e">
+<meta name="description" content="한국마사회 공공데이터 기반 경마 경주결과·일정·순위·경주마 정보 PWA">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+<title>경마 인포</title>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">🏇</span><span>경마 인포</span></div>
+  <div id="modeBadge" class="badge"></div>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="home" class="on"><i>🏠</i>홈</button>
+  <button data-tab="results"><i>🏁</i>결과</button>
+  <button data-tab="plan"><i>📅</i>일정</button>
+  <button data-tab="rank"><i>🏆</i>순위</button>
+  <button data-tab="horse"><i>🐎</i>경주마</button>
+  <button data-tab="more"><i>⚙️</i>더보기</button>
+</nav>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
